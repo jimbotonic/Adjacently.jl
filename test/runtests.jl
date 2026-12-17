@@ -26,3 +26,6 @@ end
 module NonRAOptimizationTests
 include("run_tests_nonra_optimizations.jl")
 end
+module PageRankMatrixTests
+include("run_tests_pagerank_matrix.jl")
+end

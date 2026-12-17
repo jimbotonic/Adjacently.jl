@@ -677,18 +677,21 @@ end
 """
     get_sparse_P_matrix(g::AbstractGraph{T}; column_stochastic::Bool=false) where {T<:Unsigned}
 
-Get column-stochastic transition matrix P where P[i,j] = 1/outdeg(j) for edge j→i.
-This is the standard form used for PageRank computation.
+Get the random-walk transition matrix of `g`.
 
-For row-stochastic matrix (P = D^-1 * A), use column_stochastic=false.
+By default this is the row-stochastic matrix P = D^-1 * A, with P[i,j] = 1/outdeg(i)
+for each edge i→j. This is the form `PageRank.PR(P)` expects: it iterates with P'.
+
+With column_stochastic=true it returns the transpose, P[i,j] = 1/outdeg(j) for each
+edge j→i. Do not pass that matrix to `PR(P)`, which would transpose it a second time.
 
 @param g: the graph
-@param column_stochastic: if true, return column-stochastic matrix (default: false for backward compatibility)
-@returns the sparse P matrix (column-stochastic by default)
+@param column_stochastic: if true, return the column-stochastic matrix (default: false)
+@returns the sparse P matrix (row-stochastic by default)
 
 Note: Dangling nodes (outdegree=0) result in zero columns/rows, which is correct for PageRank.
 """
-function get_sparse_P_matrix(g::AbstractGraph{T}; column_stochastic::Bool=true) where {T<:Unsigned}
+function get_sparse_P_matrix(g::AbstractGraph{T}; column_stochastic::Bool=false) where {T<:Unsigned}
 	n = nv(g)
 	I_idx = Int[]
 	J_idx = Int[]

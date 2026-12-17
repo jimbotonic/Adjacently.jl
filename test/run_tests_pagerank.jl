@@ -54,11 +54,11 @@ reverse_time = time() - reverse_start
 println("  Reverse graph built in $(round(reverse_time, digits=2))s")
 
 # Build stochastic adjacency matrix for power iteration method
-println("\n[3/5] Building column-stochastic adjacency matrix...")
+println("\n[3/5] Building row-stochastic transition matrix...")
 matrix_start = time()
 
 # Use the fixed get_sparse_P_matrix function
-P = get_sparse_P_matrix(graph)  # Returns column-stochastic by default
+P = get_sparse_P_matrix(graph)  # Row-stochastic by default; PR(P) iterates with P'
 matrix_time = time() - matrix_start
 matrix_nnz = length(P.nzval)
 n = vertices_count
