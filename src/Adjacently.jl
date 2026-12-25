@@ -107,6 +107,10 @@ include("fingerprints/Fingerprints.jl")
 using .Fingerprints
 export Fingerprints
 
+include("temporal/TemporalCodec.jl")
+using .TemporalCodec
+export TemporalCodec
+
 include("mycelial_polis/MycelialPolis.jl")
 using .MycelialPolis
 export MycelialPolis
