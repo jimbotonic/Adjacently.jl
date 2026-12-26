@@ -363,25 +363,35 @@ end
 end
 
 # node memo (one column per distinct node), then one column per candidate: no column is written twice, so the
-# work can be split across threads without changing any result
+# work can be split across threads without changing any result. Contiguous chunks run as spawned tasks, which
+# also works when several encoders run in parallel threads.
+@inline function pr_nodes!(R, nl, lo, hi, fi, ft, hour)
+    for k in lo:hi
+        @inbounds pr_node!(R, nl[k], fi, ft, hour)
+    end
+end
+@inline function pr_cols!(X, R, pmx, q, cand, wv, pr, lo, hi, fi, ft)
+    for jj in lo:hi
+        @inbounds pr_feat!(X, R, pmx, q, Int(cand[jj]), jj, fi, ft)
+        @inbounds pr[jj] = pr_score(X, wv, q, jj)
+    end
+end
 function pr_fill!(R::PairRes, pmx::PairMix, q::Vector{Float64}, cand::Vector{Int32}, wv::Vector{Float64}, pr::Vector{Float64},
                   X::Matrix{Float64}, nl::Vector{Int}, n::Int, fi::Float64, ft::Float64, hour::Int)
-    if n >= 512 && Threads.nthreads() > 1
-        Threads.@threads :static for k in eachindex(nl)
-            @inbounds pr_node!(R, nl[k], fi, ft, hour)
+    nt = Threads.nthreads()
+    if n >= 512 && nt > 1
+        m = length(nl)
+        @sync for c in 1:nt
+            lo = div((c - 1) * m, nt) + 1; hi = div(c * m, nt)
+            lo <= hi && Threads.@spawn pr_nodes!(R, nl, lo, hi, fi, ft, hour)
         end
-        Threads.@threads :static for jj in 1:n
-            @inbounds pr_feat!(X, R, pmx, q, Int(cand[jj]), jj, fi, ft)
-            @inbounds pr[jj] = pr_score(X, wv, q, jj)
+        @sync for c in 1:nt
+            lo = div((c - 1) * n, nt) + 1; hi = div(c * n, nt)
+            lo <= hi && Threads.@spawn pr_cols!(X, R, pmx, q, cand, wv, pr, lo, hi, fi, ft)
         end
     else
-        for k in eachindex(nl)
-            @inbounds pr_node!(R, nl[k], fi, ft, hour)
-        end
-        for jj in 1:n
-            @inbounds pr_feat!(X, R, pmx, q, Int(cand[jj]), jj, fi, ft)
-            @inbounds pr[jj] = pr_score(X, wv, q, jj)
-        end
+        pr_nodes!(R, nl, 1, length(nl), fi, ft, hour)
+        pr_cols!(X, R, pmx, q, cand, wv, pr, 1, n, fi, ft)
     end
     nothing
 end
