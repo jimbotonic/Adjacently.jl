@@ -9,13 +9,20 @@ mixing for people and pairs, and a 64-bit range coder.
     bytes  = encode_events(events)          # events :: Vector{NTuple{3,Int64}}
     events = decode_events(bytes)           # sorted events, identical to sort(events)
 
+    bytes  = encode_events(events; candidates=4096)              # rank more recent pairs: slower, slightly smaller
+    bytes  = encode_events(events; random_access=true)           # independent time blocks of ~100k events + index
+    window = decode_window(bytes, t_from, t_to)                  # decodes only the blocks overlapping the window
+    file_info(bytes)                                             # settings and block index
+
+Command line: `bin/temporal_codec.jl` (encode, decode, info).
+
 The model is the "E20" temporal coder. Every coded value depends only on already decoded state, so the
 decoder rebuilds the same probabilities. Floating-point results must be identical in encoder and decoder:
 decode a file with the same Julia version on the same kind of CPU that encoded it.
 """
 module TemporalCodec
 
-export encode_events, decode_events, ideal_bits, load_events, save_events
+export encode_events, decode_events, decode_window, file_info, ideal_bits, load_events, save_events
 
 # =====================================================================================================
 # Atoms and context hashing. A context is a base (an atom, or a tuple of atoms) plus a rest tuple, as in
@@ -437,5 +444,6 @@ tcode(io::Coder, mode::Int, tl) = mode == 0 ? times_T0(io, tl) : times_T(io, tl,
 
 include("temporal_structs.jl")
 include("temporal_e20.jl")
+include("temporal_format.jl")
 
 end # module

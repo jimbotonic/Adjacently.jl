@@ -280,7 +280,7 @@ pmctx(s::St, times::Vector{Int64}, i::Int, lastk1::Int) = tkey((min(bk(i > 1 ? t
 
 Run the coder. When encoding, `frames` lists the groups per distinct timestamp; when decoding pass `nothing`.
 """
-function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}})
+function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}; np::Int=DEFAULT_CANDIDATES)
     enc = io.enc; M = MM()
     multi = 0; cap = Int64(0)
     if enc
@@ -309,7 +309,7 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
            Dict{Vector{Int64},Int}(), Vector{Int64}[], Dict{Int,Int64}(),
            Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(), NONE, Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(),
            Int64[], -1, NONE, NONE, Int64[], Int64[], 0, 0,
-           Ranker(), CandMix(), PairMix(HCTX=true), PairMix(), PairMix(), PairRes(), DirRes(),
+           Ranker(), CandMix(), PairMix(HCTX=true, NP=np), PairMix(NP=np), PairMix(NP=np), PairRes(np=np), DirRes(),
            Feats(), Feats(), Int64[], Int64[], 0)
     out = NTuple{3,Int64}[]
     pk = 0; lastk1 = 0; pns = 0; gi = 0; lastm = Dict{Int64,Int}(); prevgm = 1
@@ -718,38 +718,32 @@ function frames_of(events::Vector{NTuple{3,Int64}})
     frames
 end
 
-"""
-    encode_events(events) -> Vector{UInt8}
-
-Compress a list of `(t, u, v)` events (non-negative integers, ids below 2^31).
-"""
-function encode_events(events::Vector{NTuple{3,Int64}})
+function check_events(events)
     for (t, u, v) in events
         (t >= 0 && 0 <= u < 2^31 && 0 <= v < 2^31) || throw(ArgumentError("events need t >= 0 and ids in [0, 2^31)"))
     end
+end
+function check_candidates(c::Integer)
+    MIN_CANDIDATES <= c <= MAX_CANDIDATES || throw(ArgumentError("candidates must be in [$MIN_CANDIDATES, $MAX_CANDIDATES]"))
+    Int(c)
+end
+
+# one adaptive stream (no container header)
+function encode_stream(events::Vector{NTuple{3,Int64}}, np::Int)
     io = Coder(RCENC)
-    E20!(io, frames_of(events))
+    E20!(io, frames_of(events); np=np)
     return copy(rc_finish!(io))
 end
+decode_stream(bytes::Vector{UInt8}, np::Int) = sort!(E20!(Coder(RCDEC; data=bytes), nothing; np=np))
 
 """
-    decode_events(bytes) -> Vector{NTuple{3,Int64}}
+    ideal_bits(events; candidates=1024, trace=false) -> (bits, coder)
 
-Decompress; returns the events sorted.
+Ideal code length in bits (sum of -log2 p over all coded symbols) of one stream, without range coding.
 """
-function decode_events(bytes::Vector{UInt8})
-    io = Coder(RCDEC; data=bytes)
-    return sort!(E20!(io, nothing))
-end
-
-"""
-    ideal_bits(events; trace=false) -> (bits, coder)
-
-Ideal code length in bits (sum of -log2 p over all coded symbols), without range coding.
-"""
-function ideal_bits(events::Vector{NTuple{3,Int64}}; trace::Bool=false)
+function ideal_bits(events::Vector{NTuple{3,Int64}}; candidates::Integer=DEFAULT_CANDIDATES, trace::Bool=false)
     io = Coder(IDEAL; trace=trace)
-    out = E20!(io, frames_of(events))
+    out = E20!(io, frames_of(events); np=check_candidates(candidates))
     @assert sort(out) == sort(events)
     return io.cost, io
 end
@@ -770,8 +764,3 @@ function save_events(path::AbstractString, ev)
         end
     end
 end
-
-# compile the main entry points into the package image
-precompile(encode_events, (Vector{NTuple{3,Int64}},))
-precompile(decode_events, (Vector{UInt8},))
-precompile(ideal_bits, (Vector{NTuple{3,Int64}},))

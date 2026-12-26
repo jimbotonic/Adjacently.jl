@@ -2,7 +2,7 @@
 using Test
 using Random
 using Adjacently
-using Adjacently.TemporalCodec: encode_events, decode_events, ideal_bits
+using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, file_info, ideal_bits
 
 # A synthetic message stream: repeated pairs, group messages, self-addressed messages, repeated events and new ids.
 function synthetic_stream(n::Int; seed::Int=7)
@@ -36,8 +36,27 @@ end
         bits, _ = ideal_bits(ev)
         @test isfinite(bits) && bits > 0
         @test abs(8 * length(b) - bits) < 0.01 * bits + 128       # range coder close to the ideal length
+        @test file_info(b).candidates == 1024 && !file_info(b).random_access
     end
     # a stream with a single event repeated, and with large timestamps and ids
     ev = [(Int64(4_000_000_000), Int64(2^30), Int64(17)) for _ in 1:5]
     @test decode_events(encode_events(ev)) == ev
+end
+
+@testset "TemporalCodec options and random access" begin
+    ev = sort(synthetic_stream(4000; seed=11))
+    b4 = encode_events(ev; candidates=4096)
+    @test file_info(b4).candidates == 4096 && decode_events(b4) == ev
+    @test_throws ArgumentError encode_events(ev; candidates=8)
+    b = encode_events(ev; random_access=true, block_events=700)
+    fi = file_info(b)
+    @test fi.random_access && fi.blocks >= 5 && fi.events == length(ev)
+    @test all(fi.index[k].tmax < fi.index[k+1].tmin for k in 1:fi.blocks-1)   # a timestamp never spans two blocks
+    @test decode_events(b) == ev
+    for (a, z) in ((ev[1][1], ev[1][1]), (ev[900][1], ev[2500][1]), (ev[end][1] + 1, ev[end][1] + 10), (0, typemax(Int64)))
+        @test decode_window(b, a, z) == filter(e -> a <= e[1] <= z, ev)
+    end
+    bs = encode_events(ev)
+    @test decode_window(bs, ev[100][1], ev[200][1]) == filter(e -> ev[100][1] <= e[1] <= ev[200][1], ev)
+    @test_throws ArgumentError decode_events(UInt8[0x00, 0x01, 0x02, 0x03, 0x04])
 end

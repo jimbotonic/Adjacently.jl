@@ -269,10 +269,10 @@ end
     end
     return k
 end
-function PairRes(; lr=0.012, gap=300)
+function PairRes(; lr=0.012, gap=300, np::Int=4096)
     R = PairRes(lr, gap, Float64[], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[],
                 0, Float64[], Float64[], Float64[], Float64[], Float64[], Float64[], Float64[], zeros(24, 0),
-                zeros(NFEAT), zeros(NFEAT), false, zeros(NFEAT, 4096), zeros(4096), 0, 0, zeros(NFEAT), zeros(NFEAT),
+                zeros(NFEAT), zeros(NFEAT), false, zeros(NFEAT, np), zeros(np), 0, 0, zeros(NFEAT), zeros(NFEAT),
                 0, Int[], zeros(12, 0), Dict{Int64,Int}(), Int[])
     pr_grow!(R, 1024)
     R
