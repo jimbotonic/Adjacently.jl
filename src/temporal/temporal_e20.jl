@@ -23,6 +23,7 @@ const N_mtf = sa("mtf"); const N_con = sa("con"); const N_glob = sa("glob"); con
 const N_hop2 = sa("hop2"); const N_pool = sa("pool"); const N_anc = sa("anc"); const N_co = sa("co"); const N_cnt = sa("cnt")
 const N_ss = sa("ss"); const N_c0 = sa("c0"); const N_tz0 = sa("tz0")
 const N_tp = [sa("tp$j") for j in 0:7]
+const N_dsnd = sa("dsnd"); const N_drec = sa("drec"); const A_did = sa("did")   # pair dictionary: senders, recipients, ids
 
 const NPK = 512; const FQK = 64; const FQR = 500; const NQW = 31; const NQP = 0.8; const NTR = 64; const NTZ = 4; const NTP = 6
 const CMAX = 2048; const KMAX = 12; const NUMK = 4096; const REFC = (1.0, 0.9, 7.0, 10.0)
@@ -32,8 +33,8 @@ const CMAX = 2048; const KMAX = 12; const NUMK = 4096; const REFC = (1.0, 0.9, 7
 @inline pk_b(k::Int64) = k & 0xffffffff
 
 # limits K(name) of the candidate sources
-K_one(nm) = (nm == N_comem || nm == N_hop2) ? 256 : 64
-K_nps(nm) = (nm == N_sr || nm == N_pp) ? NPK : nm == N_lg ? 64 : FQK
+K_one(nm) = (nm == N_comem || nm == N_hop2 || nm == N_drec) ? 256 : 64
+K_nps(nm) = (nm == N_sr || nm == N_pp) ? NPK : nm == N_lg ? 64 : nm == N_dsnd ? 1024 : FQK
 K_nt(nm) = 4096
 K_add(nm) = nm == N_pool ? 4096 : nm == N_glob ? 32 : nm == N_anc ? 64 : nm == N_num ? (1 << 20) : 64
 K_nr(nm) = nm == N_cnt ? 256 : nm == N_glob ? 64 : nm == N_anc ? 64 : nm == N_num ? (1 << 20) : 256
@@ -60,6 +61,7 @@ mutable struct St
     RK::Ranker; CM::CandMix; PMX::PairMix; SMX::PairMix; PSM::PairMix; PRS::PairRes; DRS::DirRes
     F1::Feats; F2::Feats; buf1::Vector{Int64}; buf2::Vector{Int64}
     i::Int
+    dx::DictUse
 end
 
 const EMPTYV = Int64[]
@@ -218,6 +220,9 @@ function code_nps!(s::St, uu::Int64)
     M = s.M; io = s.io; enc = s.enc; F = s.F1
     names = [N_sr, N_pp, N_lg, N_fs, N_fp]
     lists = [gtop(s.SR, NPK), gtop(s.P, NPK), s.recentp, s.topS, s.topP]
+    if s.dx.on
+        push!(names, N_dsnd); push!(lists, dict_senders!(s.dx))
+    end
     rk_merged!(F, s.RK, T_nps, names, lists, K_nps, OkAll())
     n = nfeat(F)
     if n > 0 && mbit(M, io, A_npsin, (bk(n),), enc ? Int(fhas(F, uu)) : 0) == 1
@@ -280,7 +285,8 @@ pmctx(s::St, times::Vector{Int64}, i::Int, lastk1::Int) = tkey((min(bk(i > 1 ? t
 
 Run the coder. When encoding, `frames` lists the groups per distinct timestamp; when decoding pass `nothing`.
 """
-function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}; np::Int=DEFAULT_CANDIDATES)
+function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}; np::Int=DEFAULT_CANDIDATES, dict::PairDict=NODICT,
+              mark::Tuple{Int,Base.RefValue{Float64}}=(0, Ref(0.0)))
     enc = io.enc; M = MM()
     multi = 0; cap = Int64(0)
     if enc
@@ -310,7 +316,7 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
            Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(), NONE, Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(),
            Int64[], -1, NONE, NONE, Int64[], Int64[], 0, 0,
            Ranker(), CandMix(), PairMix(HCTX=true, NP=np), PairMix(NP=np), PairMix(NP=np), PairRes(np=np), DirRes(),
-           Feats(), Feats(), Int64[], Int64[], 0)
+           Feats(), Feats(), Int64[], Int64[], 0, DictUse(dict))
     out = NTuple{3,Int64}[]
     pk = 0; lastk1 = 0; pns = 0; gi = 0; lastm = Dict{Int64,Int}(); prevgm = 1
     lastp = NONE
@@ -401,6 +407,9 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
                         end
                     end
                     lists = [mu, cu, gtop(s.P, 32), nearest64(s.seenl, u), s.recentp, s.topP, cm, h2]
+                    if s.dx.on
+                        push!(names, N_drec); push!(lists, get(s.dx.D.adj, u, EMPTYV))
+                    end
                     lau = get(s.lastact, u, NONE)
                     ctxs = (min(bk(length(mu)), 6), Int(s.nself > 0), lau != NONE ? min(blen(i0 - lau), 14) : 15, get(s.lastrole, u, 3))
                     if mbit(M, io, A_npself, ctxs, enc ? Int(vv == uu) : 0) == 1
@@ -657,6 +666,7 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
                 ptouch!(s, v)
                 if k == 1
                     pq = pkey(min(u, v), max(u, v))
+                    rhas(s.PR, pq) || dict_used!(s.dx, pq)
                     rtouch!(s.PR, pq); s.pc[pq] = get(s.pc, pq, 0) + 1; pm_use!(s.PMX, pq, min(u, v), max(u, v))
                     pr_use_pair!(s.PRS, Int(s.PMX.pid[pq]), u, v, gi, t); dr_single!(s.DRS, pq, u, v, gi, t)
                 end
@@ -685,6 +695,7 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
                 end
             end
         end
+        length(out) == mark[1] && (mark[2][] = io.cost)
     end
     return out
 end
@@ -729,12 +740,19 @@ function check_candidates(c::Integer)
 end
 
 # one adaptive stream (no container header)
-function encode_stream(events::Vector{NTuple{3,Int64}}, np::Int)
+function encode_stream(events::Vector{NTuple{3,Int64}}, np::Int, dict::PairDict=NODICT)
     io = Coder(RCENC)
-    E20!(io, frames_of(events); np=np)
+    E20!(io, frames_of(events); np=np, dict=dict)
     return copy(rc_finish!(io))
 end
-decode_stream(bytes::Vector{UInt8}, np::Int) = sort!(E20!(Coder(RCDEC; data=bytes), nothing; np=np))
+decode_stream(bytes::Vector{UInt8}, np::Int, dict::PairDict=NODICT) =
+    sort!(E20!(Coder(RCDEC; data=bytes), nothing; np=np, dict=dict))
+# ideal cost in bits up to the end of event `h` (the last one of its timestamp) and of the whole stream
+function stream_cost(events::Vector{NTuple{3,Int64}}, np::Int, dict::PairDict, h::Int=length(events))
+    io = Coder(IDEAL); at = Ref(0.0)
+    E20!(io, frames_of(events); np=np, dict=dict, mark=(h, at))
+    return at[], io.cost
+end
 
 """
     ideal_bits(events; candidates=1024, trace=false) -> (bits, coder)

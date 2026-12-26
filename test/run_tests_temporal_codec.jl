@@ -3,6 +3,7 @@ using Test
 using Random
 using Adjacently
 using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, file_info, ideal_bits
+const TC = Adjacently.TemporalCodec
 
 # A synthetic message stream: repeated pairs, group messages, self-addressed messages, repeated events and new ids.
 function synthetic_stream(n::Int; seed::Int=7)
@@ -59,4 +60,33 @@ end
     bs = encode_events(ev)
     @test decode_window(bs, ev[100][1], ev[200][1]) == filter(e -> ev[100][1] <= e[1] <= ev[200][1], ev)
     @test_throws ArgumentError decode_events(UInt8[0x00, 0x01, 0x02, 0x03, 0x04])
+end
+
+# A stream over `npairs` fixed contacts with ids spread out, so pairs recur across blocks.
+function contact_stream(n::Int, npairs::Int; seed::Int=5)
+    rng = MersenneTwister(seed); ids = sort!(unique!(rand(rng, 0:10^6, 2000)))
+    contacts = [(rand(rng, ids), rand(rng, ids)) for _ in 1:npairs]
+    [(Int64(1000 + 7i), Int64.(rand(rng, contacts))...) for i in 1:n]
+end
+
+@testset "TemporalCodec pair dictionary" begin
+    ev = contact_stream(6000, 1500)
+    enc(d; e=ev, B=1000) = encode_events(e; random_access=true, block_events=B, dictionary=d)
+    on = enc(:on); off = enc(:off); auto = enc(:auto)
+    @test file_info(on).dictionary.pairs > 1000 && file_info(off).dictionary === nothing
+    @test decode_events(on) == ev && decode_events(off) == ev
+    a, z = ev[2500][1], ev[3100][1]
+    @test decode_window(on, a, z) == filter(e -> a <= e[1] <= z, ev)
+    @test isempty(decode_window(on, ev[end][1] + 1, ev[end][1] + 2))
+    @test length(on) < length(off) && auto == on               # recurring contacts: the dictionary pays
+    ring = [(Int64(1000 + 7i), Int64(i % 300), Int64((i + 1) % 300)) for i in 1:6000]   # already predictable in a block
+    @test length(enc(:on; e=ring)) > length(enc(:off; e=ring)) && enc(:auto; e=ring) == enc(:off; e=ring)
+    mixed = sort(synthetic_stream(3000; seed=4))               # group, self-addressed and repeated events
+    @test decode_events(enc(:on; e=mixed, B=500)) == mixed
+    @test enc(:on; B=10^6) == enc(:off; B=10^6)                # one block: nothing recurs
+    ps = TC.recurring_pairs([TC.first_uses(b) for b in TC.cut_blocks(ev, 1000)])
+    @test TC.dict_pairs(TC.dict_bytes(ps)) == ps
+    @test_throws ArgumentError encode_events(ev; dictionary=:on)
+    @test_throws ArgumentError enc(:maybe)
+    @test_throws ArgumentError decode_events(on[1:end-1])
 end

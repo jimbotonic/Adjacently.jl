@@ -11,6 +11,7 @@ mixing for people and pairs, and a 64-bit range coder.
 
     bytes  = encode_events(events; candidates=4096)              # rank more recent pairs: slower, slightly smaller
     bytes  = encode_events(events; random_access=true)           # independent time blocks of ~100k events + index
+    bytes  = encode_events(events; random_access=true, block_events=10_000, dictionary=:on)   # smaller blocks, pair dictionary
     window = decode_window(bytes, t_from, t_to)                  # decodes only the blocks overlapping the window
     file_info(bytes)                                             # settings and block index
 
@@ -23,6 +24,8 @@ decode a file with the same Julia version on the same kind of CPU that encoded i
 module TemporalCodec
 
 export encode_events, decode_events, decode_window, file_info, ideal_bits, load_events, save_events
+
+using ..Compression: cand_encode, cand_decode
 
 # =====================================================================================================
 # Atoms and context hashing. A context is a base (an atom, or a tuple of atoms) plus a rest tuple, as in
@@ -443,6 +446,7 @@ end
 tcode(io::Coder, mode::Int, tl) = mode == 0 ? times_T0(io, tl) : times_T(io, tl, mode == 2)
 
 include("temporal_structs.jl")
+include("temporal_dict.jl")
 include("temporal_e20.jl")
 include("temporal_format.jl")
 
