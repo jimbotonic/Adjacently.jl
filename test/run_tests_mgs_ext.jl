@@ -193,3 +193,26 @@ minorbyte(path) = read(path)[5]
         @test_throws ArgumentError load_compressed_mgs3_graph(bad)
     end
 end
+
+# Graphs with more than 2^16 vertices decode into 24-bit vertex types; their adjacency lists must stay sorted and
+# duplicate-free, or has_edge and the reciprocal restore go wrong.
+@testset "MGS 24-bit vertex graphs: sorted lists and reciprocal round trip" begin
+    rng = MersenneTwister(5); n = 70_000
+    g = SimpleDiGraph{UInt32}(n)
+    for _ in 1:150_000
+        u = rand(rng, 1:n); v = rand(rng, max(1, u - 3000):min(n, u + 3000))   # local edges, many reverse pairs
+        u != v && add_edge!(g, UInt32(u), UInt32(v))
+        rand(rng) < 0.4 && u != v && add_edge!(g, UInt32(v), UInt32(u))
+    end
+    dir = mktempdir()
+    for rec in (:off, :on)
+        base = joinpath(dir, "g24_$rec")
+        write_bg_mgs3_graph(g, base; integer_encoding=:context_range, ref_window_size=7, reciprocal=rec)
+        h = load_compressed_mgs3_graph(base * ".mgz")
+        @test nv(h) == n && ne(h) == ne(g)
+        @test all(issorted(h.fadjlist[v]) && allunique(h.fadjlist[v]) for v in 1:n)
+        @test all(issorted(h.badjlist[v]) for v in 1:n)
+        @test all(sort(collect(outneighbors(g, v))) == collect(outneighbors(h, v)) for v in 1:n)
+        @test all(has_edge(h, src(e), dst(e)) for e in edges(g))
+    end
+end

@@ -60,6 +60,14 @@ function LightGraphs.add_vertex!(g::SimpleDiGraph{UInt40})
     return true
 end
 
+# insert x into the sorted list l; false if already present
+@inline function _sorted_insert!(l::AbstractVector, x)
+    i = searchsortedfirst(l, x)
+    (i <= length(l) && l[i] == x) && return false
+    i > length(l) ? push!(l, x) : insert!(l, i, x)
+    return true
+end
+
 # Implement add_edge! for our custom types
 function LightGraphs.add_edge!(g::SimpleDiGraph{UInt24}, x::UInt24, y::UInt24)
     # Ensure vertices exist
@@ -75,9 +83,9 @@ function LightGraphs.add_edge!(g::SimpleDiGraph{UInt24}, x::UInt24, y::UInt24)
         g.badjlist = [isnothing(l) ? UInt24[] : l for l in g.badjlist]  # Changed from loop to list comprehension
     end
     
-    push!(g.fadjlist[Int(x)], y)
-    push!(g.badjlist[Int(y)], x)
-    
+    # keep both lists sorted and duplicate-free, as LightGraphs does (has_edge relies on it)
+    _sorted_insert!(g.fadjlist[Int(x)], y) || return false
+    _sorted_insert!(g.badjlist[Int(y)], x)
     return true
 end
 
@@ -96,9 +104,9 @@ function LightGraphs.add_edge!(g::SimpleDiGraph{UInt40}, x::UInt40, y::UInt40)
         g.badjlist = [isnothing(l) ? UInt40[] : l for l in g.badjlist]  # Changed from loop to list comprehension
     end
     
-    push!(g.fadjlist[Int(x)], y)
-    push!(g.badjlist[Int(y)], x)
-    
+    # keep both lists sorted and duplicate-free, as LightGraphs does (has_edge relies on it)
+    _sorted_insert!(g.fadjlist[Int(x)], y) || return false
+    _sorted_insert!(g.badjlist[Int(y)], x)
     return true
 end
 
@@ -113,8 +121,8 @@ function LightGraphs.add_edge!(g::SimpleDiGraph{UInt24}, e::SimpleEdge{UInt24})
         g.badjlist = [isnothing(l) ? UInt24[] : l for l in g.badjlist]
     end
     
-    push!(g.fadjlist[Int(src(e))], dst(e))
-    push!(g.badjlist[Int(dst(e))], src(e))
+    _sorted_insert!(g.fadjlist[Int(src(e))], dst(e)) || return false
+    _sorted_insert!(g.badjlist[Int(dst(e))], src(e))
     return true
 end
 
@@ -129,8 +137,8 @@ function LightGraphs.add_edge!(g::SimpleDiGraph{UInt40}, e::SimpleEdge{UInt40})
         g.badjlist = [isnothing(l) ? UInt40[] : l for l in g.badjlist]
     end
     
-    push!(g.fadjlist[Int(src(e))], dst(e))
-    push!(g.badjlist[Int(dst(e))], src(e))
+    _sorted_insert!(g.fadjlist[Int(src(e))], dst(e)) || return false
+    _sorted_insert!(g.badjlist[Int(dst(e))], src(e))
     return true
 end
 
