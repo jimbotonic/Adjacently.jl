@@ -2,7 +2,7 @@
 using Test
 using Random
 using Adjacently
-using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, file_info, ideal_bits
+using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits
 const TC = Adjacently.TemporalCodec
 
 # A synthetic message stream: repeated pairs, group messages, self-addressed messages, repeated events and new ids.
@@ -32,7 +32,7 @@ end
 @testset "TemporalCodec round trip" begin
     for (n, seed) in ((1, 1), (50, 2), (3000, 3))
         ev = synthetic_stream(n; seed=seed)
-        b = encode_events(ev)
+        b = encode_events(ev; model=:pair)
         @test decode_events(b) == sort(ev)
         bits, _ = ideal_bits(ev)
         @test isfinite(bits) && bits > 0
@@ -71,13 +71,18 @@ end
 
 @testset "TemporalCodec pair dictionary" begin
     ev = contact_stream(6000, 1500)
-    enc(d; e=ev, B=1000) = encode_events(e; random_access=true, block_events=B, dictionary=d)
+    enc(d; e=ev, B=1000) = encode_events(e; random_access=true, block_events=B, dictionary=d, model=:pair)
     on = enc(:on); off = enc(:off); auto = enc(:auto)
     @test file_info(on).dictionary.pairs > 1000 && file_info(off).dictionary === nothing
     @test decode_events(on) == ev && decode_events(off) == ev
     a, z = ev[2500][1], ev[3100][1]
     @test decode_window(on, a, z) == filter(e -> a <= e[1] <= z, ev)
     @test isempty(decode_window(on, ev[end][1] + 1, ev[end][1] + 2))
+    f = EventFile(on)          # opened once, many look-ups, same answers as opening it each time
+    @test all(1:8) do i
+        x, y = ev[(i * length(ev)) ÷ 9][1], ev[min(end, (i * length(ev)) ÷ 9 + 40i)][1]
+        decode_window(f, x, y) == filter(e -> x <= e[1] <= y, ev) == decode_window(on, x, y)
+    end
     @test length(on) < length(off) && auto == on               # recurring contacts: the dictionary pays
     ring = [(Int64(1000 + 7i), Int64(i % 300), Int64((i + 1) % 300)) for i in 1:6000]   # already predictable in a block
     @test length(enc(:on; e=ring)) > length(enc(:off; e=ring)) && enc(:auto; e=ring) == enc(:off; e=ring)
@@ -89,4 +94,129 @@ end
     @test_throws ArgumentError encode_events(ev; dictionary=:on)
     @test_throws ArgumentError enc(:maybe)
     @test_throws ArgumentError decode_events(on[1:end-1])
+end
+
+# Daily records: many senders per timestamp; and a course log: people walk through the same items in order.
+function daily_stream(days::Int; seed::Int=6)
+    rng = MersenneTwister(seed); ev = NTuple{3,Int64}[]
+    for d in 1:days, u in 1:300
+        rand(rng) < 0.4 && append!(ev, [(Int64(86400d), Int64(u), Int64(1000 + v)) for v in unique(rand(rng, 1:80, rand(rng, 1:3)))])
+    end
+    sort!(ev)
+end
+function course_stream(n::Int; seed::Int=8)
+    rng = MersenneTwister(seed); at = zeros(Int, 200); ev = NTuple{3,Int64}[]; t = Int64(0)
+    while length(ev) < n
+        u = rand(rng, 1:200); t += rand(rng, 1:30)
+        at[u] = rand(rng) < 0.9 ? mod1(at[u] + 1, 60) : rand(rng, 1:60)
+        push!(ev, (t, Int64(u), Int64(500 + at[u])))
+    end
+    ev
+end
+
+@testset "TemporalCodec sender-first coder" begin
+    for ev in (daily_stream(40), course_stream(4000), sort(synthetic_stream(3000; seed=9)))
+        s = encode_events(ev; model=:sender); p = encode_events(ev; model=:pair)
+        @test file_info(s).model == :sender && file_info(p).model == :pair
+        @test decode_events(s) == ev && decode_events(p) == ev
+        @test encode_events(ev) == (length(s) < length(p) ? s : p)
+    end
+    @test file_info(encode_events(daily_stream(40))).model == :sender
+    @test file_info(encode_events(course_stream(4000))).model == :sender
+    ev = course_stream(5000)
+    b = encode_events(ev; random_access=true, block_events=1000)
+    @test file_info(b).model == :sender && file_info(b).blocks == 5 && decode_events(b) == ev
+    a, z = ev[1500][1], ev[2600][1]
+    @test decode_window(b, a, z) == filter(e -> a <= e[1] <= z, ev)
+    for e in (NTuple{3,Int64}[], [(Int64(5), Int64(2)^31 - 1, Int64(0))], [(Int64(9), Int64(3), Int64(3)) for _ in 1:4])
+        @test decode_events(encode_events(e; model=:sender)) == e
+    end
+    @test_throws ArgumentError encode_events(ev; model=:other)
+    @test_throws ArgumentError encode_events(ev; model=:sender, random_access=true, dictionary=:on)
+end
+
+@testset "TemporalCodec snapshots" begin
+    TC = Adjacently.TemporalCodec
+    rng = Random.MersenneTwister(5)
+    # a clustered network recorded at one timestamp, then single events
+    net = unique([(Int64(500), Int64(20 * c + a), Int64(20 * c + b)) for c in 0:149 for a in 0:19 for b in 0:19 if a != b && rand(rng) < 0.6])
+    later = [(Int64(500 + 7k), Int64(rand(rng, 0:3500)), Int64(rand(rng, 0:3500))) for k in 1:3000]
+    early = [(Int64(k ÷ 3), Int64(rand(rng, 0:200)), Int64(rand(rng, 0:200))) for k in 1:900]
+    ev = vcat(early, net, net[1:50], later); s = sort(ev)     # 50 repeated events inside the snapshot
+    @test length(net) >= TC.SNAP_MIN
+    g = TC.frames_of(filter(e -> e[1] == 500, ev))[1][2]; h = TC.snapshot_groups(TC.snapshot_bytes(g))
+    @test [(x.u, x.recs, x.cnts) for x in h] == [(x.u, x.recs, x.cnts) for x in g]
+    for m in (:pair, :sender, :auto)
+        b = encode_events(ev; model=m)
+        @test file_info(b).snapshots && decode_events(b) == s
+    end
+    b = encode_events(ev; snapshots=:off)
+    @test !file_info(b).snapshots && decode_events(b) == s && length(encode_events(ev)) < length(b)
+    for d in (:off, :on)
+        r = encode_events(ev; random_access=true, block_events=1000, dictionary=d, model=:pair)
+        @test decode_events(r) == s && file_info(r).events == length(s)
+        @test decode_window(r, 500, 500) == filter(e -> e[1] == 500, s)
+        @test decode_window(r, 501, 9000) == filter(e -> 501 <= e[1] <= 9000, s)
+    end
+    r = encode_events(ev; random_access=true, block_events=1000, model=:sender); @test decode_events(r) == s
+    @test decode_events(encode_events(net)) == sort(net)       # nothing but a snapshot
+    @test !file_info(encode_events(later)).snapshots
+    old = encode_events(later); old[3] = 0x01; @test_throws ArgumentError decode_events(old)
+    @test_throws ArgumentError encode_events(ev; snapshots=:on)
+end
+
+@testset "TemporalCodec static graphs by common neighbours" begin
+    TC = Adjacently.TemporalCodec; rng = Random.MersenneTwister(8)
+    # overlapping groups: every member of a group is linked to every other
+    E = Set{Tuple{Int64,Int64}}()
+    for _ in 1:260
+        g = unique(rand(rng, 0:700, 14) .+ rand(rng, 0:60) * 10)
+        for a in g, b in g; a < b && push!(E, (a, b)); end
+    end
+    und = sort!([(Int64(9), a, b) for (a, b) in E]); mixed = sort!(vcat([rand(rng) < 0.5 ? (t, a, b) : (t, b, a) for (t, a, b) in und], [(Int64(9), b, a) for (t, a, b) in und[1:200]], [(Int64(9), Int64(5), Int64(5))], und[1:9]))
+    @test length(und) >= TC.SNAP_MIN ÷ 2
+    for ev in (und, mixed)
+        g = TC.frames_of(ev)[1][2]; b = TC.snapshot_bytes(g); h = TC.snapshot_groups(b)
+        @test [(x.u, x.recs, x.cnts) for x in h] == [(x.u, x.recs, x.cnts) for x in g]
+        _, pos = TC.get_varint(b, 1); _, pos = TC.get_varint(b, pos); @test b[pos] & 0x04 != 0
+    end
+    for f in ("one population", "two populations"), groups in (false, true)       # sender-first coder: header choices
+        ev = NTuple{3,Int64}[]
+        for t in 1:700
+            u = rand(rng, 0:60); off = f == "one population" ? 0 : 100
+            for v in unique(rand(rng, 0:50, groups ? 5 : 1)); push!(ev, (t, u, v + off)); end
+        end
+        @test decode_events(encode_events(ev; model=:sender)) == sort(ev)
+    end
+end
+
+@testset "TemporalCodec swapped sides and tiny files" begin
+    # people go through a list of items in order; the item stands in the first column, so the second one is easier to code first
+    R = Xoshiro(5); ev = NTuple{3,Int64}[]; t = 0; at = rand(R, 0:300, 60)
+    for _ in 1:4000
+        k = rand(R, 1:60); at[k] = mod(at[k] + 1, 301); t += rand(R, 1:40); push!(ev, (t, at[k], 1000 + k))
+    end
+    b = encode_events(ev); @test file_info(b).swapped; @test decode_events(b) == sort(ev)
+    r = encode_events(ev; model=:sender, random_access=true, block_events=1000)
+    @test decode_events(r) == sort(ev); @test decode_window(r, 500, 9000) == filter(e -> 500 <= e[1] <= 9000, sort(ev))
+    @test !file_info(encode_events(ev; model=:pair)).swapped
+    for n in 0:3, ra in (false, true)
+        e = NTuple{3,Int64}[(k, 5, k) for k in 1:n]; @test decode_events(encode_events(e; random_access=ra)) == e
+    end
+end
+
+@testset "TemporalCodec repeated events" begin
+    # every sender has a usual number of repeats: knowing the sender must make the counts cheap
+    R = Xoshiro(5); usual = rand(R, 1:9, 40); ev = NTuple{3,Int64}[]; free = NTuple{3,Int64}[]; t = 0
+    for _ in 1:3000
+        t += rand(R, 1:50); u = rand(R, 1:40); v = rand(R, 1:500)
+        for _ in 1:usual[u]; push!(ev, (t, u, v)); end
+        for _ in 1:rand(R, 1:9); push!(free, (t, u, v)); end
+    end
+    x = TC.encode_events(ev; model=:sender); y = TC.encode_events(free; model=:sender)
+    @test TC.decode_events(x) == sort(ev)
+    @test TC.decode_events(y) == sort(free)
+    @test length(x) + 700 < length(y)
+    big = [(Int64(i ÷ 3000), Int64(i ÷ 3000 % 2), Int64(7)) for i in 0:20000]      # very large counts
+    @test TC.decode_events(TC.encode_events(big; model=:sender)) == big
 end

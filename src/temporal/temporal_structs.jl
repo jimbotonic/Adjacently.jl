@@ -7,8 +7,20 @@ const DEAD = typemin(Int64)
 mutable struct Recency
     n::Int; t::Vector{Int32}; pos::Dict{Int64,Int}; at::Vector{Int64}; T::Int; tot::Int; top::Int
 end
-Recency(cap::Integer) = Recency(Int(cap), zeros(Int32, cap), Dict{Int64,Int}(), fill(DEAD, cap), 0, 0,
-                                1 << (64 - leading_zeros(Int64(cap))))
+Recency(cap::Integer=0) = Recency(1024, zeros(Int32, 1024), Dict{Int64,Int}(), fill(DEAD, 1024), 0, 0, 1024)
+# out of slots: renumber the live ones, so memory follows the number of items and not the number of uses
+function rc_compact!(R::Recency)
+    live = Int64[R.at[i] for i in 1:R.T if R.at[i] != DEAD]; m = length(live)
+    n = max(1024, nextpow(2, 2m + 2)); R.n = n; R.top = n; R.t = zeros(Int32, n); R.at = fill(DEAD, n)
+    @inbounds for i in 1:m
+        R.at[i] = live[i]; R.pos[live[i]] = i; R.t[i] = 1
+    end
+    @inbounds for i in 1:n
+        j = i + (i & -i)
+        j <= n && (R.t[j] += R.t[i])
+    end
+    R.T = m
+end
 @inline function rc_add!(R::Recency, i::Int, d::Int32)
     t = R.t; n = R.n
     @inbounds while i <= n
@@ -37,6 +49,7 @@ end
 @inline ritem(R::Recency, r::Integer) = R.at[rc_sel(R, R.tot - Int(r))]
 @inline rhas(R::Recency, x::Int64) = haskey(R.pos, x)
 function rtouch!(R::Recency, x::Int64)
+    R.T == R.n && rc_compact!(R)
     p = get(R.pos, x, 0)
     if p != 0
         rc_add!(R, p, Int32(-1)); R.at[p] = DEAD; R.tot -= 1

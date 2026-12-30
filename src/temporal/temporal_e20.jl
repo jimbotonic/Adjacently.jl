@@ -43,6 +43,18 @@ K_sndm(nm) = nm == N_ss ? 16 : nm == N_cnt ? 128 : nm == N_c0 ? 64 : nm == N_sr 
 struct Grp
     u::Int64; recs::Vector{Int64}; cnts::Vector{Int64}
 end
+# The groups of each distinct timestamp, built when asked for: only the sorted events are kept.
+struct Frames <: AbstractVector{Tuple{Int64,Vector{Grp}}}
+    ev::Vector{NTuple{3,Int64}}; at::Vector{Int}; hub::Bool          # at: first event of each timestamp, then the end; hub: regrouped around hubs
+end
+Base.size(F::Frames) = (length(F.at) - 1,)
+Base.IndexStyle(::Type{Frames}) = IndexLinear()
+function Base.getindex(F::Frames, k::Int)
+    @boundscheck checkbounds(F, k)
+    g = groups_of(F.ev, F.at[k], F.at[k+1] - 1)
+    (F.ev[F.at[k]][1], F.hub ? hubs_or_same(g) : g)
+end
+frame_times(F::Frames) = Int64[F.ev[F.at[k]][1] for k in 1:length(F)]
 
 mutable struct St
     M::MM; io::Coder; enc::Bool
@@ -62,6 +74,8 @@ mutable struct St
     F1::Feats; F2::Feats; buf1::Vector{Int64}; buf2::Vector{Int64}
     i::Int
     dx::DictUse
+    ppl::People
+    M2::MM; w0::Vector{Float64}; w1::Vector{Float64}
 end
 
 const EMPTYV = Int64[]
@@ -79,7 +93,8 @@ function ptouch!(s::St, x::Int64)
     if !rhas(s.P, x)
         insert!(s.seenl, searchsortedfirst(s.seenl, x), x); push!(s.newhist, x)
     end
-    rtouch!(s.P, x)
+    rtouch!(s.P, x); o = get(s.cS, x, 0)
+    pc_touch!(s.ppl, x, pc_class(o, get(s.cP, x, 0) - o))
 end
 
 @inline lwn(s::St) = Int(s.grpnew != NONE && s.anch == s.grpnew)
@@ -104,6 +119,44 @@ function person!(s::St, ctx::Int64, u::Int64, v::Int64)
     x = person0!(s, ctx, u, v); s.anch = x; x
 end
 
+# new id by its distance, in unseen ids, from the anchor a0 (both sides alternating)
+function new_anchor!(M::MM, io::Coder, s::St, ctx::Int64, a0::Int64, qk::Int, v::Int64)
+    enc = io.enc
+    zr = Int64(0)
+    if enc
+        d = abs(v - a0); zr = ucnt(s, a0, d - 1) + (findfirst(==(v), ucands(s, a0, d)) - 1)
+    end
+    z = muint(M, io, (ctx, A_new, s.anch == NONE, qk), zr)
+    hi = Int64(1)
+    while ucnt(s, a0, hi) <= z
+        hi *= 2
+    end
+    lo = Int64(-1)
+    while hi - lo > 1
+        mid = fld(lo + hi, 2)
+        ucnt(s, a0, mid) > z ? (hi = mid) : (lo = mid)
+    end
+    ucnt(s, a0, Int64(0)) > z && (hi = 0)
+    return ucands(s, a0, hi)[z-ucnt(s, a0, hi - 1)+1]
+end
+# new id relative to the largest id so far: above it by distance, below it by the number of unseen ids in between
+const A_nfs = sa("nfs"); const A_nfu = sa("nfu"); const A_nfd = sa("nfd")
+function new_frontier!(M::MM, io::Coder, s::St, role::Int, v::Int64)
+    enc = io.enc; m = s.maxid; room = uo(s, Int64(-1), m + 1)          # unseen ids below the largest id
+    if room == 0 || mbit(M, io, (A_nfs, role), (), enc ? Int(v > m) : 0) == 1
+        return m + 1 + muint(M, io, (A_nfu, role), enc ? v - m - 1 : Int64(0))
+    end
+    k = muint(M, io, (A_nfd, role), enc ? uo(s, v, m + 1) : Int64(0))
+    enc && return v
+    k < room || throw(ArgumentError("damaged stream"))
+    lo = Int64(-1); hi = m                      # largest y with more than k unseen ids in y..m
+    while hi - lo > 1
+        mid = fld(lo + hi, 2)
+        uo(s, mid - 1, m + 1) > k ? (lo = mid) : (hi = mid)
+    end
+    return lo
+end
+
 function person0!(s::St, ctx::Int64, u::Int64, v::Int64)
     M = s.M; io = s.io; enc = s.enc
     L = u != NOU ? getl(s.mtf, u) : EMPTYV
@@ -114,7 +167,7 @@ function person0!(s::St, ctx::Int64, u::Int64, v::Int64)
         end
     end
     if s.P.tot > 0 && mbit(M, io, ctx, (A_seen, lwn(s)), enc ? Int(rhas(s.P, v)) : 0) == 1
-        return ritem(s.P, muint(M, io, (ctx, A_rg), enc ? Int64(rrank(s.P, v)) : 0))
+        return pc_code!(s.ppl, io, ctx, v)
     end
     if s.grpnew != NONE           # NEWA: distance in unseen ids from the previous new id of this group
         a = s.grpnew
@@ -186,22 +239,16 @@ function person0!(s::St, ctx::Int64, u::Int64, v::Int64)
         nh = s.newhist; tl = sort(nh[max(1, length(nh) - NQW + 1):end])
         a0 = tl[min(length(tl) - 1, unsafe_trunc(Int, length(tl) * NQP))+1]; qk = 1
     end
-    zr = Int64(0)
-    if enc
-        d = abs(v - a0); zr = ucnt(s, a0, d - 1) + (findfirst(==(v), ucands(s, a0, d)) - 1)
+    # two predictors of a new id; the one that was cheaper lately is used, the other one learns alongside
+    role = (s.anch == NONE ? 1 : 2) + (s.curk1 == 1 ? 0 : 2); sh = Coder(IDEAL)
+    if s.w1[role] < s.w0[role]
+        c0 = io.cost; x = new_frontier!(s.M2, io, s, role, v); c1 = io.cost - c0
+        new_anchor!(M, sh, s, ctx, a0, qk, x); c0 = sh.cost
+    else
+        c0 = io.cost; x = new_anchor!(M, io, s, ctx, a0, qk, v); c0 = io.cost - c0
+        new_frontier!(s.M2, sh, s, role, x); c1 = sh.cost
     end
-    z = muint(M, io, (ctx, A_new, s.anch == NONE, qk), zr)
-    hi = Int64(1)
-    while ucnt(s, a0, hi) <= z
-        hi *= 2
-    end
-    lo = Int64(-1)
-    while hi - lo > 1
-        mid = fld(lo + hi, 2)
-        ucnt(s, a0, mid) > z ? (hi = mid) : (lo = mid)
-    end
-    ucnt(s, a0, Int64(0)) > z && (hi = 0)
-    x = ucands(s, a0, hi)[z-ucnt(s, a0, hi - 1)+1]
+    s.w0[role] = 0.98 * s.w0[role] + c0; s.w1[role] = 0.98 * s.w1[role] + c1
     s.maxid = max(s.maxid, x); s.grpnew = x
     ntf && rk_update!(s.RK, T_nt, F, x)
     push!(s.grpnews, x)
@@ -210,9 +257,6 @@ end
 
 function code_sender!(s::St, tag::Int64, uu::Int64)
     M = s.M; io = s.io; enc = s.enc
-    if s.SR.tot > 0 && mbit(M, io, A_sseen, (tag,), enc ? Int(rhas(s.SR, uu)) : 0) == 1
-        return ritem(s.SR, muint(M, io, (A_srank, tag), enc ? Int64(rrank(s.SR, uu)) : 0))
-    end
     return person!(s, A_snd, NOU, uu)
 end
 
@@ -285,7 +329,7 @@ pmctx(s::St, times::Vector{Int64}, i::Int, lastk1::Int) = tkey((min(bk(i > 1 ? t
 
 Run the coder. When encoding, `frames` lists the groups per distinct timestamp; when decoding pass `nothing`.
 """
-function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}; np::Int=DEFAULT_CANDIDATES, dict::PairDict=NODICT,
+function E20!(io::Coder, frames::Union{Nothing,Frames}; np::Int=DEFAULT_CANDIDATES, dict::PairDict=NODICT,
               mark::Tuple{Int,Base.RefValue{Float64}}=(0, Ref(0.0)))
     enc = io.enc; M = MM()
     multi = 0; cap = Int64(0)
@@ -298,13 +342,13 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
     end
     capv = muint(M, io, A_cap, cap)
     multi = nbit(io, multi)
-    tl = enc ? Int64[f[1] for f in frames] : Int64[]
+    tl = enc ? frame_times(frames) : Int64[]
     best = 0
-    if enc            # three timestamp models, the cheapest is named by a 3-symbol header
-        costs = [(c = Coder(IDEAL); tcode(c, o, tl); c.cost) for o in 0:2]
+    if enc            # four timestamp models, the cheapest is named by a 4-symbol header
+        costs = time_costs(tl)
         best = argmin(costs) - 1
     end
-    mode = msym(M, io, fm(hm(hm(SEEDC, 7), A_tmode)), 3, best)
+    mode = msym(M, io, fm(hm(hm(SEEDC, 7), A_tmode)), 4, best)
     tio_trace = io.trace
     times = tcode(io, mode, tl)
 
@@ -316,12 +360,13 @@ function E20!(io::Coder, frames::Union{Nothing,Vector{Tuple{Int64,Vector{Grp}}}}
            Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(), NONE, Dict{Int64,Int}(), Dict{Int64,Tuple{Int,Int}}(),
            Int64[], -1, NONE, NONE, Int64[], Int64[], 0, 0,
            Ranker(), CandMix(), PairMix(HCTX=true, NP=np), PairMix(NP=np), PairMix(NP=np), PairRes(np=np), DirRes(),
-           Feats(), Feats(), Int64[], Int64[], 0, DictUse(dict))
+           Feats(), Feats(), Int64[], Int64[], 0, DictUse(dict), People(), MM(), zeros(4), zeros(4))
     out = NTuple{3,Int64}[]
     pk = 0; lastk1 = 0; pns = 0; gi = 0; lastm = Dict{Int64,Int}(); prevgm = 1
     lastp = NONE
     for i in eachindex(times)
         t = times[i]; i0 = i - 1; s.i = i0
+        length(out) >= io.next && race_meet!(io, length(out))
         g = enc ? frames[i][2] : Grp[]
         if i0 % FQR == 0
             s.topS = topk(s.cS, FQK); s.topP = topk(s.cP, FQK)
@@ -705,28 +750,28 @@ insorted(x::Int64, v::Vector{Int64}) = (j = searchsortedfirst(v, x); j <= length
 # =====================================================================================================
 # Public API
 # =====================================================================================================
-function frames_of(events::Vector{NTuple{3,Int64}})
-    ev = sort(events)
-    frames = Tuple{Int64,Vector{Grp}}[]
-    i = 1; n = length(ev)
-    while i <= n
-        t = ev[i][1]; grps = Grp[]
-        while i <= n && ev[i][1] == t
-            u = ev[i][2]; recs = Int64[]; cnts = Int64[]
-            while i <= n && ev[i][1] == t && ev[i][2] == u
-                v = ev[i][3]
-                if !isempty(recs) && recs[end] == v
-                    cnts[end] += 1
-                else
-                    push!(recs, v); push!(cnts, 1)
-                end
-                i += 1
+function groups_of(ev::Vector{NTuple{3,Int64}}, i::Int, z::Int)
+    grps = Grp[]
+    @inbounds while i <= z
+        u = ev[i][2]; recs = Int64[]; cnts = Int64[]
+        while i <= z && ev[i][2] == u
+            v = ev[i][3]
+            if !isempty(recs) && recs[end] == v
+                cnts[end] += 1
+            else
+                push!(recs, v); push!(cnts, 1)
             end
-            push!(grps, Grp(u, recs, cnts))
+            i += 1
         end
-        push!(frames, (t, grps))
+        push!(grps, Grp(u, recs, cnts))
     end
-    frames
+    grps
+end
+function frames_of(events::Vector{NTuple{3,Int64}})
+    ev = issorted(events) ? events : sort(events); at = Int[]
+    for i in eachindex(ev); (i == 1 || ev[i][1] != ev[i-1][1]) && push!(at, i); end
+    push!(at, length(ev) + 1)
+    Frames(ev, at, false)
 end
 
 function check_events(events)
@@ -740,13 +785,13 @@ function check_candidates(c::Integer)
 end
 
 # one adaptive stream (no container header)
-function encode_stream(events::Vector{NTuple{3,Int64}}, np::Int, dict::PairDict=NODICT)
+function encode_stream(events::Vector{NTuple{3,Int64}}, np::Int, dict::PairDict=NODICT, sf::Bool=false)
     io = Coder(RCENC)
-    E20!(io, frames_of(events); np=np, dict=dict)
+    sf ? sender_first!(io, frames_of(events); np=np) : E20!(io, frames_of(events); np=np, dict=dict)
     return copy(rc_finish!(io))
 end
-decode_stream(bytes::Vector{UInt8}, np::Int, dict::PairDict=NODICT) =
-    sort!(E20!(Coder(RCDEC; data=bytes), nothing; np=np, dict=dict))
+decode_stream(bytes::Vector{UInt8}, np::Int, dict::PairDict=NODICT, sf::Bool=false) =
+    sort!(sf ? sender_first!(Coder(RCDEC; data=bytes), nothing; np=np) : E20!(Coder(RCDEC; data=bytes), nothing; np=np, dict=dict))
 # ideal cost in bits up to the end of event `h` (the last one of its timestamp) and of the whole stream
 function stream_cost(events::Vector{NTuple{3,Int64}}, np::Int, dict::PairDict, h::Int=length(events))
     io = Coder(IDEAL); at = Ref(0.0)

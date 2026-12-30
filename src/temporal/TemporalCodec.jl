@@ -10,20 +10,22 @@ mixing for people and pairs, and a 64-bit range coder.
     events = decode_events(bytes)           # sorted events, identical to sort(events)
 
     bytes  = encode_events(events; candidates=4096)              # rank more recent pairs: slower, slightly smaller
-    bytes  = encode_events(events; random_access=true)           # independent time blocks of ~100k events + index
-    bytes  = encode_events(events; random_access=true, block_events=10_000, dictionary=:on)   # smaller blocks, pair dictionary
+    bytes  = encode_events(events; random_access=true)           # independent time blocks of ~10k events + index
+    bytes  = encode_events(events; random_access=true, block_events=1_000, dictionary=:on)   # smaller blocks, pair dictionary
+    bytes  = encode_events(events; model=:sender)                # sender-first coder (default :auto tries both, keeps the smaller)
     window = decode_window(bytes, t_from, t_to)                  # decodes only the blocks overlapping the window
     file_info(bytes)                                             # settings and block index
 
 Command line: `bin/temporal_codec.jl` (encode, decode, info).
 
-The model is the "E20" temporal coder. Every coded value depends only on already decoded state, so the
+Two coders share these parts: the "E20" pair coder (who talks to whom, predicted as a pair) and the sender-first
+coder (senders of a timestamp in id order, then recipients given the sender). Every coded value depends only on already decoded state, so the
 decoder rebuilds the same probabilities. Floating-point results must be identical in encoder and decoder:
 decode a file with the same Julia version on the same kind of CPU that encoded it.
 """
 module TemporalCodec
 
-export encode_events, decode_events, decode_window, file_info, ideal_bits, load_events, save_events
+export encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits, load_events, save_events
 
 using ..Compression: cand_encode, cand_decode
 
@@ -86,6 +88,15 @@ const PB = 24; const PT = Int64(1) << PB
 const MASK = typemax(UInt64); const TOP = UInt64(1) << 56; const SH = 56
 const IDEAL = 0; const RCENC = 1; const RCDEC = 2
 
+# Two coders on the same stream, each writing its own output. They meet after 1/16, 2/16, ... of the events and compare
+# costs; one that is clearly behind stops. The result does not depend on which of them runs faster.
+mutable struct Race
+    n::Int; cost::Matrix{Float64}; done::Vector{Int}; lost::Vector{Bool}; lock::Threads.Condition
+end
+const RACE_STEPS = 16
+Race(n::Int) = Race(n, zeros(2, RACE_STEPS), [0, 0], [false, false], Threads.Condition())
+struct RaceLost <: Exception end
+
 mutable struct Coder
     mode::Int
     enc::Bool
@@ -93,10 +104,11 @@ mutable struct Coder
     low::UInt128; rng::UInt64; cache::UInt64; csize::Int; out::Vector{UInt8}
     d::Vector{UInt8}; p::Int; c::UInt64; r::UInt64
     trace::Bool; tk::Vector{UInt8}; tv::Vector{Int64}; tc::Vector{Float64}
+    race::Union{Nothing,Race}; lane::Int; next::Int          # the race, which of the two coders this is, events at the next meeting
 end
 function Coder(mode::Int; data::Vector{UInt8}=UInt8[], trace::Bool=false)
     io = Coder(mode, mode != RCDEC, 0.0, UInt128(0), MASK, UInt64(0), 1, UInt8[], data, 2, UInt64(0), UInt64(0),
-               trace, UInt8[], Int64[], Float64[])
+               trace, UInt8[], Int64[], Float64[], nothing, 0, typemax(Int))
     if mode == RCDEC
         for _ in 1:8
             rc_in!(io)
@@ -443,11 +455,17 @@ function times_T(io::Coder, tl::Vector{Int64}, F::Bool)   # opt 'DP' (F=false) o
     out
 end
 
-tcode(io::Coder, mode::Int, tl) = mode == 0 ? times_T0(io, tl) : times_T(io, tl, mode == 2)
+tcode(io::Coder, mode::Int, tl) = mode == 0 ? times_T0(io, tl) : mode == 3 ? times_X(io, tl) : times_T(io, tl, mode == 2)
+time_costs(tl) = fetch.([Threads.@spawn((c = Coder(IDEAL); tcode(c, o, tl); c.cost)) for o in 0:3])
 
+include("temporal_times.jl")
 include("temporal_structs.jl")
 include("temporal_dict.jl")
+include("temporal_people.jl")
 include("temporal_e20.jl")
+include("temporal_sender.jl")
+include("temporal_triangles.jl")
+include("temporal_snapshot.jl")
 include("temporal_format.jl")
 
 end # module

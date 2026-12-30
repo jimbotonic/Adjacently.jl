@@ -1,15 +1,19 @@
 #!/usr/bin/env julia
 # Command-line front end of Adjacently.TemporalCodec (lossless compression of timestamped event streams).
 #
-#   julia --project -t auto bin/temporal_codec.jl encode events.csv out.tc [--candidates N]
+#   julia --project -t auto bin/temporal_codec.jl encode events.csv out.tc [--candidates N] [--model auto|pair|sender]
 #                                                       [--random-access [--block-events N] [--dictionary auto|on|off]]
 #   julia --project -t auto bin/temporal_codec.jl decode in.tc events.csv [--from T] [--to T]
 #   julia --project bin/temporal_codec.jl info in.tc
 #
 # events.csv: one event per line, "t,u,v" (timestamp, sender, recipient), non-negative integers.
 # --candidates N     pair candidates ranked by the pair models (default 1024; 4096 is slower, slightly smaller)
+# --model M          pair = predict who talks to whom as a pair (messages, replies); sender = senders in id order, then
+#                    their recipients (daily records, course or purchase logs); auto (default) = run both and keep the
+#                    smaller file, stopping one early when it is clearly behind (with --random-access: judged on samples)
+# A timestamp holding a whole network (20,000 events or more) is stored as a static graph when a trial shows it pays.
 # --random-access    independent time blocks with an index; decoding a time window reads only its blocks
-# --block-events N   events per block with --random-access (default 100000); smaller blocks: faster look-ups, larger file
+# --block-events N   events per block with --random-access (default 10000); smaller blocks: faster look-ups, larger file
 # --dictionary M     with --random-access: store the pairs that recur across blocks once (default auto)
 #                    auto = code a few short samples both ways and keep the dictionary only if it should pay
 # --from/--to T      decode only the events with from <= t <= to
@@ -18,7 +22,7 @@ using Adjacently.TemporalCodec
 
 function usage()
     println(stderr, """usage:
-      temporal_codec.jl encode events.csv out.tc [--candidates N]
+      temporal_codec.jl encode events.csv out.tc [--candidates N] [--model auto|pair|sender]
                                [--random-access [--block-events N] [--dictionary auto|on|off]]
       temporal_codec.jl decode in.tc events.csv [--from T] [--to T]
       temporal_codec.jl info in.tc""")
@@ -31,7 +35,7 @@ function parse_opts(args)
         a = args[i]
         if a == "--random-access"
             opt[a] = "1"
-        elseif a in ("--candidates", "--block-events", "--dictionary", "--from", "--to")
+        elseif a in ("--candidates", "--model", "--block-events", "--dictionary", "--from", "--to")
             i < length(args) || usage()
             opt[a] = args[i+1]; i += 1
         elseif startswith(a, "--")
@@ -53,14 +57,15 @@ function main(args)
             println(stderr, "--block-events and --dictionary need --random-access"); usage()
         end
         dict in ("auto", "on", "off") || usage()
+        model = get(opt, "--model", "auto"); model in ("auto", "pair", "sender") || usage()
         ev = load_events(pos[1])
         t = time()
         b = encode_events(ev; candidates=parse(Int, get(opt, "--candidates", "1024")),
-                          random_access=ra, dictionary=Symbol(dict),
-                          block_events=parse(Int, get(opt, "--block-events", "100000")))
+                          random_access=ra, dictionary=Symbol(dict), model=Symbol(model),
+                          block_events=parse(Int, get(opt, "--block-events", "10000")))
         write(pos[2], b)
-        d = file_info(b).dictionary
-        println("events ", length(ev), " bytes ", length(b), " bits/event ", round(8 * length(b) / max(1, length(ev)), digits=4),
+        fi = file_info(b); d = fi.dictionary; md = string(fi.model, fi.snapshots ? " + snapshots" : "", fi.swapped ? " swapped" : "")
+        println("events ", length(ev), " bytes ", length(b), " bits/event ", round(8 * length(b) / max(1, length(ev)), digits=4), " model ", md,
                 ra ? (d === nothing ? " dictionary none" : " dictionary $(d.pairs) pairs $(d.bytes) bytes") : "", " time ", round(time() - t, digits=1), " s")
     elseif cmd == "decode" && length(pos) == 2
         b = read(pos[1]); t = time()
@@ -71,7 +76,7 @@ function main(args)
         println("events ", length(ev), " time ", round(time() - t, digits=1), " s")
     elseif cmd == "info" && length(pos) == 1
         fi = file_info(read(pos[1]))
-        println("bytes ", fi.bytes, " candidates ", fi.candidates, " random_access ", fi.random_access,
+        println("bytes ", fi.bytes, " candidates ", fi.candidates, " model ", fi.model, fi.snapshots ? " + snapshots" : "", " random_access ", fi.random_access,
                 fi.random_access ? " blocks $(fi.blocks) events $(fi.events)" : "",
                 fi.dictionary === nothing ? "" : " dictionary $(fi.dictionary.pairs) pairs $(fi.dictionary.bytes) bytes")
         for (k, b) in enumerate(fi.index)
