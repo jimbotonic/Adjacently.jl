@@ -236,3 +236,25 @@ end
     end
     @test_throws ArgumentError encode_fast(E3[(1, -1, 2)]); @test_throws ArgumentError encode_fast(E3[(1, 1, 2)]; by=:other)
 end
+
+# The bytes of a file must not depend on the processor: a fixed list, made without library random numbers, has known fingerprints (FNV-1a).
+@testset "TemporalCodec same bytes on every processor" begin
+    function fixed_list(n)
+        x = UInt64(88172645463325252); r(k) = (x ⊻= x << 13; x ⊻= x >> 7; x ⊻= x << 17; Int64(x % UInt64(k)))
+        ev = NTuple{3,Int64}[]; t = Int64(1_000_000_000)
+        while length(ev) < n
+            t += r(4) == 0 ? r(5000) : r(60); u = min(r(300), r(300))
+            if r(3) == 0 && length(ev) > 5
+                e = ev[end-r(5)]; push!(ev, (t, e[3], e[2]))
+            else
+                for _ in 1:1+r(3); push!(ev, (t, u, (u * 7 + min(r(40), r(40))) % 300)); end
+            end
+        end
+        sort!(ev[1:n])
+    end
+    fnv(b) = foldl((h, x) -> (h ⊻ x) * 0x00000100000001b3, b; init=0xcbf29ce484222325)
+    ev = fixed_list(3000)
+    for (m, len, h) in ((:sender, 6128, 0x1180afffe0057d52), (:pair, 6562, 0x04912b3b683a2772))
+        b = encode_events(ev; model=m); @test length(b) == len; @test fnv(b) == h; @test decode_events(b) == ev
+    end
+end

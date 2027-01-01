@@ -120,6 +120,40 @@ function sf_rates!(S::Soft, n::Int)
         end
     end
 end
+# The two sums below decide how a file is read, so the order of the additions is part of the format: it is written out here and
+# must not be left to the compiler, which would choose it by the vector width of the processor. Blocks of 32 (or 16) running sums with fused
+# multiply-add, the blocks added up in a fixed order, then the rest one by one.
+const V8 = NTuple{8,Float32}
+@inline dot8(w, X, i::Int, k::Int, A::V8) = @inbounds (fma(w[i+1], X[k+1], A[1]), fma(w[i+2], X[k+2], A[2]), fma(w[i+3], X[k+3], A[3]), fma(w[i+4], X[k+4], A[4]),
+    fma(w[i+5], X[k+5], A[5]), fma(w[i+6], X[k+6], A[6]), fma(w[i+7], X[k+7], A[7]), fma(w[i+8], X[k+8], A[8]))
+@inline add4(A, B, C, D) = ((B + A) + C) + D
+function sf_dot(w::Vector{Float32}, X::Matrix{Float32}, j::Int, nf::Int)
+    a = 0.0f0; i = 0; o = (j - 1) * size(X, 1)
+    if nf >= 32
+        A = B = C = D = (0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0, 0.0f0)
+        while i + 32 <= nf
+            A = dot8(w, X, i, o + i, A); B = dot8(w, X, i + 8, o + i + 8, B); C = dot8(w, X, i + 16, o + i + 16, C); D = dot8(w, X, i + 24, o + i + 24, D); i += 32
+        end
+        h = map(add4, A, B, C, D); a = ((h[1] + h[5]) + (h[3] + h[7])) + ((h[2] + h[6]) + (h[4] + h[8]))
+    end
+    @inbounds while i < nf; i += 1; a = fma(w[i], X[o+i], a); end
+    a
+end
+@inline odds4(p, a::Float64, i::Int) = @inbounds (x1 = a * p[i+1]; x2 = a * p[i+2]; x3 = a * p[i+3]; x4 = a * p[i+4]; (x1 / (1 + x1), x2 / (1 + x2), x3 / (1 + x3), x4 / (1 + x4)))
+@inline fsq(q::Float64, g::Float64) = fma(q, 1 - q, g)
+function sf_odds(p::Vector{Float64}, a::Float64, n::Int)                    # sums of q and of q (1 - q), q = a p / (1 + a p)
+    f = 0.0; g = 0.0; i = 0
+    if n >= 16
+        F1 = F2 = F3 = F4 = G1 = G2 = G3 = G4 = (0.0, 0.0, 0.0, 0.0)
+        while i + 16 <= n
+            q = odds4(p, a, i); F1 = map(+, F1, q); G1 = map(fsq, q, G1); q = odds4(p, a, i + 4); F2 = map(+, F2, q); G2 = map(fsq, q, G2)
+            q = odds4(p, a, i + 8); F3 = map(+, F3, q); G3 = map(fsq, q, G3); q = odds4(p, a, i + 12); F4 = map(+, F4, q); G4 = map(fsq, q, G4); i += 16
+        end
+        h = map(add4, F1, F2, F3, F4); f = (h[1] + h[3]) + (h[2] + h[4]); h = map(add4, G1, G2, G3, G4); g = (h[1] + h[3]) + (h[2] + h[4])
+    end
+    @inbounds while i < n; i += 1; x = a * p[i]; q = x / (1 + x); f += q; g = fsq(q, g); end
+    f, g
+end
 function sf_probs!(S::Soft, n::Int, ctxs)
     empty!(S.sets); nf = S.nf
     for (i, c) in enumerate(ctxs)
@@ -139,11 +173,7 @@ function sf_probs!(S::Soft, n::Int, ctxs)
     end
     X = S.X; z = S.z; p = S.p; q = S.q; m = -Inf32
     @inbounds for j in 1:n
-        a = 0.0f0
-        @simd for f in 1:nf
-            a += w[f] * X[f, j]
-        end
-        z[j] = a; m = max(m, a)
+        a = sf_dot(w, X, j, nf); z[j] = a; m = max(m, a)
     end
     @inbounds @simd for j in 1:n
         q[j] = sf_exp(max(z[j] - m, -40.0f0))
@@ -198,10 +228,7 @@ function sf_order!(S::Soft, n::Int, m::Float64, val::Vector{Int64})
     for i in 1:n; o[i] = i; end
     sort!(o, by=j -> @inbounds(val[S.cand[j]]))
     for _ in 1:8
-        a = exp(l); f = 0.0; g = 0.0
-        @inbounds @simd for j in 1:n
-            x = a * p[j]; q = x / (1 + x); f += q; g += q * (1 - q)
-        end
+        f, g = sf_odds(p, exp(l), n)
         d = clamp((goal - f) / (g + 1e-9), -2.0, 2.0); l += d
         abs(d) < 1e-3 && break
     end
