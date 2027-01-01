@@ -288,6 +288,7 @@ end
 Decompress the whole file; returns the events sorted.
 """
 function decode_events(bytes::Vector{UInt8})
+    isfast(bytes) && return Fast.all_events(FastFile(bytes))
     np, blocked, idx, pos, dr = read_header(bytes)
     blocked || return decode_part(bytes[pos:end], np, NODICT, bytes[4])
     return decode_blocks(bytes, np, idx, collect(eachindex(idx)), read_dict(bytes, dr))
@@ -320,7 +321,8 @@ function decode_window(f::EventFile, t_from::Integer, t_to::Integer)
                      decode_part(f.bytes[f.pos:end], f.np, NODICT, f.bytes[4])
     return filter(e -> t_from <= e[1] <= t_to, ev)
 end
-decode_window(bytes::Vector{UInt8}, t_from::Integer, t_to::Integer) = decode_window(EventFile(bytes), t_from, t_to)
+decode_window(bytes::Vector{UInt8}, t_from::Integer, t_to::Integer) =
+    isfast(bytes) ? window_events(FastFile(bytes), t_from, t_to) : decode_window(EventFile(bytes), t_from, t_to)
 
 """
     file_info(bytes) -> NamedTuple

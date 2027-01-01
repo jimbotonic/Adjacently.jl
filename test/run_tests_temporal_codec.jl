@@ -2,7 +2,8 @@
 using Test
 using Random
 using Adjacently
-using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits
+using Adjacently.TemporalCodec: encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits,
+                                encode_fast, FastFile, person_events, window_events
 const TC = Adjacently.TemporalCodec
 
 # A synthetic message stream: repeated pairs, group messages, self-addressed messages, repeated events and new ids.
@@ -219,4 +220,19 @@ end
     @test length(x) + 700 < length(y)
     big = [(Int64(i ÷ 3000), Int64(i ÷ 3000 % 2), Int64(7)) for i in 0:20000]      # very large counts
     @test TC.decode_events(TC.encode_events(big; model=:sender)) == big
+end
+
+@testset "TemporalCodec fast search files" begin
+    R = Xoshiro(9); E3 = NTuple{3,Int64}; big = Int64(1) << 59
+    streams = [E3[], E3[(5, 3, 3)], fill((7, 2, 9), 100), synthetic_stream(3000), E3[(rand(R, 0:50), rand(R, 0:5), rand(R, 0:5)) for _ in 1:2000],
+               E3[(rand(R, 0:big), rand(R, 0:4big), rand(R, 0:4big)) for _ in 1:300], E3[(i ÷ 50, 1, i % 50) for i in 1:3000], E3[(i, i, 0) for i in 1:3000]]
+    for ev in streams, by in (:sender, :recipient, :time, :both), B in (1, 32)
+        s = sort(ev); b = encode_fast(ev; by=by, block_events=B); f = FastFile(b); col = by == :recipient ? 3 : 2
+        @test decode_events(b) == s
+        people = isempty(s) ? [0] : [rand(R, s)[col] for _ in 1:10]
+        @test all(p -> person_events(f, p) == filter(e -> e[col] == p, s), [people; 123456789])
+        times = isempty(s) ? [0] : [rand(R, s)[1] for _ in 1:10]
+        @test all(t -> decode_window(b, t - 3, t + 3) == filter(e -> t - 3 <= e[1] <= t + 3, s), times)
+    end
+    @test_throws ArgumentError encode_fast(E3[(1, -1, 2)]); @test_throws ArgumentError encode_fast(E3[(1, 1, 2)]; by=:other)
 end

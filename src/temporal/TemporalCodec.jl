@@ -16,6 +16,13 @@ mixing for people and pairs, and a 64-bit range coder.
     window = decode_window(bytes, t_from, t_to)                  # decodes only the blocks overlapping the window
     file_info(bytes)                                             # settings and block index
 
+Fast search (fixed tables, blocks of 32 events; larger files, look-ups in microseconds, integer arithmetic only):
+
+    bytes = encode_fast(events; by=:sender)                      # or :recipient, :time, :both
+    f     = FastFile(bytes)                                      # open once
+    person_events(f, person)                                     # all events of one person
+    window_events(f, t_from, t_to)                               # all events in a time window
+
 Command line: `bin/temporal_codec.jl` (encode, decode, info).
 
 Two coders share these parts: the "E20" pair coder (who talks to whom, predicted as a pair) and the sender-first
@@ -25,7 +32,8 @@ decode a file with the same Julia version on the same kind of CPU that encoded i
 """
 module TemporalCodec
 
-export encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits, load_events, save_events
+export encode_events, decode_events, decode_window, EventFile, file_info, ideal_bits, load_events, save_events,
+       encode_fast, FastFile, person_events, person_events!, window_events, window_events!, isfast
 
 using ..Compression: cand_encode, cand_decode
 
@@ -467,5 +475,7 @@ include("temporal_sender.jl")
 include("temporal_triangles.jl")
 include("temporal_snapshot.jl")
 include("temporal_format.jl")
+include("temporal_fast.jl")
+using .Fast
 
 end # module
