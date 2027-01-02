@@ -31,8 +31,7 @@ function tx_bit!(M::TxModel, io::Coder, node::Int64, s1::Int, s2::Int, b::Int)::
     sel[1] = s1; sel[2] = min((s2 - 1) >> 1, 63) * 8 + ((s1 - 1) >> 6) + 1; sel[3] = kk * 24 + M.hr + 1; sel[4] = kk * 64 + min(M.ba, 63) + 1
     m = 0.0
     @inbounds for j in 1:TX_M
-        w = M.w[j]; q = sel[j]; y = 0.0
-        @simd for i in 1:TX_IN; y += w[i, q] * x[i]; end
+        w = M.w[j]; q = sel[j]; y = fixed_dot(w, x, q, TX_IN)
         d[j] = clamp(y, -11.0, 11.0); m += M.v[j, s1] * d[j]
     end
     pm = sq(m); z = (clamp(m, -7.999, 7.999) + 8) * 2; j = unsafe_trunc(Int, z); fr = z - j; a = M.a; a2 = M.a2; s4 = sel[4]

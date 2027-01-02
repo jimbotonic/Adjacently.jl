@@ -23,13 +23,12 @@ end
 @inline tg_hb(x::Int) = x < 3 ? x : (L = blen(x); 2L + ((x >> (L - 2)) & 1) - 1)
 
 function tg_bit!(M::TriMix, io::Coder, s1::Int, s2::Int, bit::Int)
-    st = M.st; ix = M.ix; za = 0.0; zb = 0.0
+    st = M.st; ix = M.ix
     @inbounds for k in 1:TG_K
         i = ix[k]; st[k] = tg_lgt(M.p[i, k]); st[TG_K+k] = tg_lgt(M.f[i, k])
     end
     st[TG_N] = 0.3
-    @inbounds @simd for k in 1:TG_N; za += M.w[k, s1] * st[k]; end
-    @inbounds @simd for k in 1:TG_N; zb += M.v[k, s2] * st[k]; end
+    za = fixed_dot(M.w, st, s1, TG_N); zb = fixed_dot(M.v, st, s2, TG_N)
     qa = clamp(tg_sig(za), 1e-5, 1 - 1e-5); qb = clamp(tg_sig(zb), 1e-5, 1 - 1e-5); z = (tg_lgt(qa) + tg_lgt(qb)) / 2
     x = clamp((z + 8) * 2, 0.0, 31.999); b = unsafe_trunc(Int, x); r = x - b
     q = clamp((2 * tg_sig(z) + M.apm[b+1, s2] * (1 - r) + M.apm[b+2, s2] * r) / 3, 1e-5, 1 - 1e-5)

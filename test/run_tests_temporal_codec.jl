@@ -258,3 +258,18 @@ end
         b = encode_events(ev; model=m); @test length(b) == len; @test fnv(b) == h; @test decode_events(b) == ev
     end
 end
+
+# Every sum of fractions that decides how a file is read has its order of additions written out. These fingerprints show a change of that order at once;
+# a whole file can hide it, because most last-digit differences do not change a coded bit.
+@testset "TemporalCodec sums in a fixed order" begin
+    function prints()
+        h = UInt64(88172645463325252); f = UInt64(0xcbf29ce484222325)
+        nx() = (h ⊻= h << 13; h ⊻= h >> 7; h ⊻= h << 17; (h % Int64) / 2.0^63)
+        for _ in 1:200, n in (19, 29, 84, 91)
+            w = [nx() for _ in 1:n, _ in 1:2]; x = [8 * nx() for _ in 1:n]
+            for y in (TC.fixed_dot(w, x, 2, n), TC.fixed_sum(w, n, n)); f = (f ⊻ reinterpret(UInt64, y)) * 0x100000001b3; end
+        end
+        f
+    end
+    @test prints() == 0x480446f4721099a1
+end

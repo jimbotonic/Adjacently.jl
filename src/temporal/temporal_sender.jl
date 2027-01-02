@@ -443,8 +443,8 @@ function nr_learn!(R::Near, n::Int, v::Int)
         g = R.m[j] / s; i = R.ix[j]; p = R.pos[j]; w[i] += g; h[v > p ? blen(v - p) : blen(p - v + 1), v > p ? 1 : 2, nr_kind(i)] += g
     end
     w[NR_A+1] += u / s
-    sum(w) > NR_CAP && (w .*= 0.5)
-    for k in 1:3; x = @view h[:, :, k]; sum(x) > NR_CAP && (x .*= 0.5); end
+    fixed_sum(w, 0, length(w)) > NR_CAP && (w .*= 0.5)
+    for k in 1:3; x = @view h[:, :, k]; fixed_sum(h, (k - 1) * length(x), length(x)) > NR_CAP && (x .*= 0.5); end
 end
 mutable struct NewIds
     seen::SeenIds; lo::Int64; hi::Int64; last::Int64; M1::MM; M2::MM; c1::Float64; c2::Float64; rate::Float64; tag::Int64; T::IdTree

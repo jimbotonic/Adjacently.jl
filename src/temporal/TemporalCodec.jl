@@ -252,6 +252,31 @@ end
 # =====================================================================================================
 # numpy-compatible pairwise summation (np.sum of a contiguous float64 vector)
 # =====================================================================================================
+# Sum of w[i, q] * x[i] for i in 1:n. The order of the additions decides how a file is read, so it is part of the format and written out here:
+# four running sums with fused multiply-add, then the rest one by one. Never leave such a sum to @simd: the compiler would pick the order by processor.
+@inline function fixed_dot(w::Matrix{Float64}, x::Vector{Float64}, q::Int, n::Int)
+    a = b = c = d = 0.0; i = 0; m = n & ~3
+    @inbounds while i < m
+        a = fma(w[i+1, q], x[i+1], a); b = fma(w[i+2, q], x[i+2], b); c = fma(w[i+3, q], x[i+3], c); d = fma(w[i+4, q], x[i+4], d); i += 4
+    end
+    y = (a + c) + (b + d)
+    @inbounds while i < n; i += 1; y = fma(w[i, q], x[i], y); end
+    y
+end
+# Sum of the n >= 2 numbers a[o+1:o+n], for the same reason not Julia's `sum`: 16 running sums, the first one starting from the first two numbers
+function fixed_sum(a::Array{Float64}, o::Int, n::Int)
+    z = (0.0, 0.0, 0.0, 0.0); y = a[o+1] + a[o+2]; i = o + 2; e = o + n
+    if n >= 18
+        A = (y, 0.0, 0.0, 0.0); B = C = D = z
+        four(k) = @inbounds (a[k+1], a[k+2], a[k+3], a[k+4])
+        while i + 16 <= e
+            A = map(+, A, four(i)); B = map(+, B, four(i + 4)); C = map(+, C, four(i + 8)); D = map(+, D, four(i + 12)); i += 16
+        end
+        h = map((p, q, r, s) -> ((p + q) + r) + s, A, B, C, D); y = (h[1] + h[3]) + (h[2] + h[4])
+    end
+    while i < e; i += 1; y += a[i]; end
+    y
+end
 function npsum(a::AbstractVector{Float64}, lo::Int, n::Int)
     @inbounds if n < 8
         r = 0.0
